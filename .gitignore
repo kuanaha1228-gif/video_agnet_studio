@@ -1,0 +1,9 @@
+node_modules/
+dist/
+dist-server/
+data/
+.env
+.env.local
+.openidea/
+.DS_Store
+*.log
