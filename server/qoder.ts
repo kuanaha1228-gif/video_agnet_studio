@@ -4,6 +4,13 @@ import path from 'node:path';
 import { loadSettings } from './config.js';
 import { runBin } from './ffmpeg.js';
 
+export function isBinAccessible(binPath: string): boolean {
+  const trimmed = (binPath || '').trim();
+  if (!trimmed) return false;
+  if (path.isAbsolute(trimmed)) return fs.existsSync(trimmed);
+  return true; // bare command name resolved via system PATH
+}
+
 export function killProcessTree(child: ChildProcess): void {
   const pid = child.pid;
   if (!pid) {
@@ -13,7 +20,11 @@ export function killProcessTree(child: ChildProcess): void {
   if (process.platform === 'win32') {
     spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
   } else {
-    try { child.kill('SIGTERM'); } catch { /* ignore */ }
+    try {
+      process.kill(-pid, 'SIGTERM');
+    } catch {
+      try { child.kill('SIGTERM'); } catch { /* ignore */ }
+    }
   }
 }
 
@@ -35,7 +46,7 @@ export async function listQoderModels(): Promise<string[]> {
     'GLM-5.4',
     'Auto',
   ];
-  if (!fs.existsSync(settings.qoderCliPath)) return fallback;
+  if (!isBinAccessible(settings.qoderCliPath)) return fallback;
 
   try {
     const res = await runBin(settings.qoderCliPath, ['--list-models']);
@@ -82,7 +93,7 @@ export interface QoderRunResult {
  */
 export function runQoderCli(opts: QoderRunOptions): Promise<QoderRunResult> {
   const settings = loadSettings();
-  if (!fs.existsSync(settings.qoderCliPath)) {
+  if (!isBinAccessible(settings.qoderCliPath)) {
     return Promise.reject(new Error(`未找到 Qoder CLI：${settings.qoderCliPath}，请在设置中检查路径`));
   }
 
@@ -127,6 +138,7 @@ export function runQoderCli(opts: QoderRunOptions): Promise<QoderRunResult> {
       cwd: opts.cwd || process.cwd(),
       env: opts.env ?? process.env,
       windowsHide: true,
+      detached: process.platform !== 'win32',
     });
 
     opts.onSpawn?.(child);

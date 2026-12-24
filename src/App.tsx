@@ -7,6 +7,7 @@ import {
   MonitorPlay,
   Settings,
   Table2,
+  Trash2,
 } from 'lucide-react';
 import type {
   CutItem,
@@ -206,6 +207,26 @@ export function App() {
       syncProjectUrl(res.project.projectId);
       setCenterTab('storyboard');
       showToast(`已创建独立工程「${res.project.name}」`);
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function handleDeleteProject() {
+    if (!project) return;
+    const confirmed = window.confirm(
+      `确定删除工程「${project.name}」及其上传的所有素材和分镜记录吗？此操作不可恢复。`,
+    );
+    if (!confirmed) return;
+    try {
+      setPlaying(false);
+      setCurrentTime(0);
+      const deletedName = project.name;
+      const res = await api.deleteProject(project.projectId);
+      setProjects(res.projects);
+      const nextId = res.projects[0]?.projectId || 'default';
+      await bootstrap(nextId);
+      showToast(`已删除工程「${deletedName}」`);
     } catch (e) {
       showToast(e instanceof Error ? e.message : String(e));
     }
@@ -443,6 +464,16 @@ export function App() {
             onClick={() => void handleNewProject()}
           >
             <FolderPlus size={14} />
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-sm btn-icon"
+            style={{ color: '#fb7185' }}
+            title="删除当前工程"
+            onClick={() => void handleDeleteProject()}
+          >
+            <Trash2 size={14} />
           </button>
 
           <select

@@ -30,6 +30,7 @@ import { resolveFfmpegBin, resolveFfprobeBin } from './ffmpeg.js';
 import { generateOrRefineStoryboard, listAvailableModels } from './llm.js';
 import { buildCutMixedAudio } from './mixer.js';
 import { cancelMotionJob, getMotionJob, startWholeCutMotionJob } from './motion.js';
+import { isBinAccessible } from './qoder.js';
 import { scanAssetFolders } from './scanner.js';
 import { generateSoundStudioBed, isSoundStudioAvailable } from './soundStudio.js';
 import { synthesizeShotNarration } from './tts.js';
@@ -104,7 +105,7 @@ app.get('/api/health', (_req, res) => {
     capabilities: c,
     ffmpeg: c.lockSettings ? 'configured' : resolveFfmpegBin(),
     ffprobe: c.lockSettings ? 'configured' : resolveFfprobeBin(),
-    qoderCliExists: fs.existsSync(settings.qoderCliPath),
+    qoderCliExists: isBinAccessible(settings.qoderCliPath),
     motionSkillExists: fs.existsSync(path.join(settings.motionSkillPath, 'SKILL.md')),
     soundStudioSkillExists: isSoundStudioAvailable(),
     model: settings.model,
@@ -274,6 +275,12 @@ app.post('/api/projects/:projectId/assets/upload', uploadMiddleware.array('files
       accepted++;
     }
 
+    const skipScan = String((req.body as { skipScan?: string })?.skipScan || '') === 'true';
+    if (skipScan) {
+      res.json({ project, uploadedCount: accepted, warnings, projects: listProjects() });
+      return;
+    }
+
     // Re-scan project uploadRoot + any existing local assetRoots
     const rootsToScan = Array.from(new Set([uploadRoot, ...project.assetRoots]));
     const { assets, validRoots, warnings: scanWarnings } = await scanAssetFolders(rootsToScan);
@@ -297,6 +304,115 @@ app.post('/api/projects/:projectId/assets/upload', uploadMiddleware.array('files
       project,
       uploadedCount: accepted,
       warnings: [...warnings, ...scanWarnings],
+      projects: listProjects(),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+// Chunked upload for large videos (>70MB) to safely bypass Cloudflare's 100MB single-request limit
+app.post('/api/projects/:projectId/assets/upload-chunk', uploadMiddleware.single('chunk'), async (req, res) => {
+  try {
+    const projectId = String(req.params.projectId);
+    const project = loadProject(projectId);
+    const uploadRoot = getProjectUploadDir(projectId);
+    const file = req.file;
+    const body = req.body as {
+      uploadId?: string;
+      chunkIndex?: string;
+      totalChunks?: string;
+      relativePath?: string;
+      skipScan?: string;
+    };
+
+    if (!file) {
+      res.status(400).json({ error: '缺少上传分片数据' });
+      return;
+    }
+
+    const uploadId = String(body.uploadId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    const chunkIndex = Number(body.chunkIndex);
+    const totalChunks = Number(body.totalChunks);
+    const relRaw = decodeUploadName(String(body.relativePath || file.originalname));
+
+    if (!uploadId || !Number.isInteger(chunkIndex) || !Number.isInteger(totalChunks) || totalChunks < 1) {
+      try { fs.unlinkSync(file.path); } catch { /* ignore */ }
+      res.status(400).json({ error: '无效的分片参数' });
+      return;
+    }
+
+    const safeRel = sanitizeRelativeUploadPath(relRaw);
+    const ext = path.extname(safeRel).toLowerCase();
+    if (!ALLOWED_UPLOAD_EXTS.has(ext)) {
+      try { fs.unlinkSync(file.path); } catch { /* ignore */ }
+      res.status(400).json({ error: `不支持的文件类型：${relRaw}` });
+      return;
+    }
+
+    const chunkDir = path.join(uploadRoot, '.chunks', uploadId);
+    fs.mkdirSync(chunkDir, { recursive: true });
+    const chunkDest = path.join(chunkDir, `part_${String(chunkIndex).padStart(5, '0')}`);
+    fs.renameSync(file.path, chunkDest);
+
+    if (chunkIndex < totalChunks - 1) {
+      res.json({ ok: true, completed: false, chunkIndex });
+      return;
+    }
+
+    // Assemble final file on the last chunk
+    const destPath = path.resolve(uploadRoot, safeRel);
+    if (!destPath.startsWith(path.resolve(uploadRoot) + path.sep)) {
+      fs.rmSync(chunkDir, { recursive: true, force: true });
+      res.status(400).json({ error: `拒绝非法路径：${relRaw}` });
+      return;
+    }
+
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
+    const ws = fs.createWriteStream(destPath);
+    for (let i = 0; i < totalChunks; i++) {
+      const partPath = path.join(chunkDir, `part_${String(i).padStart(5, '0')}`);
+      if (!fs.existsSync(partPath)) {
+        ws.close();
+        throw new Error(`分片缺失：#${i}`);
+      }
+      await new Promise<void>((resolve, reject) => {
+        const rs = fs.createReadStream(partPath);
+        rs.on('error', reject);
+        rs.on('end', () => resolve());
+        rs.pipe(ws, { end: false });
+      });
+    }
+    await new Promise<void>((resolve, reject) => {
+      ws.on('finish', resolve);
+      ws.on('error', reject);
+      ws.end();
+    });
+    try { fs.rmSync(chunkDir, { recursive: true, force: true }); } catch { /* ignore */ }
+
+    if (String(body.skipScan || '') === 'true') {
+      res.json({ ok: true, completed: true, project, uploadedCount: 1, warnings: [], projects: listProjects() });
+      return;
+    }
+
+    const rootsToScan = Array.from(new Set([uploadRoot, ...project.assetRoots]));
+    const { assets, validRoots, warnings: scanWarnings } = await scanAssetFolders(rootsToScan);
+    const prevAnalysisMap = new Map(project.assets.filter((a) => a.analysis).map((a) => [a.id, a.analysis]));
+    for (const a of assets) {
+      if (a.kind === 'image') a.thumbUrl = `/api/projects/${project.projectId}/media/${a.id}`;
+      if (prevAnalysisMap.has(a.id)) a.analysis = prevAnalysisMap.get(a.id);
+    }
+
+    project.assetRoots = validRoots;
+    project.assets = assets;
+    saveProject(project);
+
+    res.json({
+      ok: true,
+      completed: true,
+      project,
+      uploadedCount: 1,
+      warnings: scanWarnings,
       projects: listProjects(),
     });
   } catch (err) {

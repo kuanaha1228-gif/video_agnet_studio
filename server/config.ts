@@ -48,6 +48,12 @@ export const VOICE_OPTIONS: VoiceOption[] = [
 ];
 
 function detectPythonPath(): string {
+  if (process.platform !== 'win32') {
+    for (const candidate of ['/opt/homebrew/bin/python3', '/usr/local/bin/python3', '/usr/bin/python3']) {
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    return 'python3';
+  }
   const home = os.homedir();
   const localApp = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
   const pythonDir = path.join(localApp, 'Programs', 'Python');
@@ -61,14 +67,31 @@ function detectPythonPath(): string {
   return 'python';
 }
 
+function detectQoderCliPath(): string {
+  const home = os.homedir();
+  if (process.platform === 'win32') {
+    const winDefault = path.join(home, '.qoder', 'bin', 'qodercli', 'qodercli.exe');
+    return fs.existsSync(winDefault) ? winDefault : 'qodercli';
+  }
+  const unixCandidates = [
+    path.join(home, '.qoder', 'bin', 'qodercli', 'qodercli'),
+    '/opt/homebrew/bin/qodercli',
+    '/usr/local/bin/qodercli',
+    path.join(home, '.local', 'bin', 'qodercli'),
+  ];
+  for (const c of unixCandidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return 'qodercli';
+}
+
 export function getDefaultSettings(): StudioSettings {
   const home = os.homedir();
   return {
     model: process.env.QODER_MODEL?.trim() || 'DeepSeek-Flash',
     defaultVoice: process.env.DEFAULT_TTS_VOICE?.trim() || 'zh-CN-YunyangNeural',
     defaultRate: '+0%',
-    qoderCliPath:
-      process.env.QODER_CLI_PATH?.trim() || path.join(home, '.qoder', 'bin', 'qodercli', 'qodercli.exe'),
+    qoderCliPath: process.env.QODER_CLI_PATH?.trim() || detectQoderCliPath(),
     motionSkillPath:
       process.env.MOTION_SKILL_PATH?.trim() || path.join(home, '.agents', 'skills', 'motion-showreel'),
     soundStudioSkillPath:

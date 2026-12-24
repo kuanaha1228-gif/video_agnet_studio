@@ -219,7 +219,7 @@ export async function generateOrRefineStoryboard(params: {
    - 对于长视频素材，绝对不要机械从 0 秒切或等分切！必须根据 segments 里实际看到的画面内容，精准挑选对应画面所在的 sourceIn ~ sourceOut 区间；
    - 在 reply 中明确告知用户选用了哪些画面、淘汰了哪些重复/质量一般的素材及理由。
 2. 只能从素材清单中选择真实存在的 assetId（kind === "video" 或 "image" 用于画面，kind === "audio" 可用于 bgmAssetId）。image 素材 sourceIn 固定为 0，sourceOut 设为希望停留的秒数（如 3~5 秒）。
-3. sourceIn 与 sourceOut 必须严格落在对应视频素材 [0, duration] 范围内，每个镜头时长与旁白语速匹配（中文播音约每秒 4~4.8 字）。
+3. sourceIn 与 sourceOut 必须严格落在对应视频素材 [0, duration] 范围内；中文企业宣传片带自然气口停顿的真实语速约为 **3.0~3.5 字/秒**（例如 5 秒镜头只写 14~17 个字，切勿塞满 25 个字导致语速很赶），每镜结尾留半秒呼吸感。
 4. subtitles 是该镜头旁白按呼吸切分的短字幕数组（每条 8~16 字，不带多余末尾标点）。
 5. 音轨处理（audioPolicy）由你决策：
    - originalAudioMode: "mute" | "keep" | "duck"

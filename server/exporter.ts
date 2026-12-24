@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { AssetItem, CutItem, ExportJob, ProjectData } from '../shared/types.js';
 import { EXPORT_DIR, ensureDataDirs, getServerCapabilities } from './config.js';
 import { resolveFfmpegBin, runBin } from './ffmpeg.js';
-import { buildCutMixedAudio, getCutTimelineLayout } from './mixer.js';
+import { NARRATION_LEAD_IN_SEC, buildCutMixedAudio, getCutTimelineLayout } from './mixer.js';
 
 const exportJobs = new Map<string, ExportJob>();
 
@@ -50,10 +50,17 @@ function escapeAssText(text: string): string {
   return text.replace(/\\/g, '\\\\').replace(/\{/g, '\\{').replace(/\}/g, '\\}').replace(/\r?\n/g, '\\N');
 }
 
+function getDefaultSubtitleFont(): string {
+  if (process.platform === 'darwin') return 'PingFang SC';
+  if (process.platform === 'win32') return 'Microsoft YaHei';
+  return 'Noto Sans CJK SC';
+}
+
 function buildAssSubtitles(cut: CutItem, width: number, height: number): string {
   const layout = getCutTimelineLayout(cut);
   const fontSize = Math.max(28, Math.round(height * 0.044));
   const marginV = Math.round(height * 0.068);
+  const fontName = getDefaultSubtitleFont();
 
   const header = `[Script Info]
 ScriptType: v4.00+
@@ -63,7 +70,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: PromoSub,Microsoft YaHei,${fontSize},&H00FFFFFF,&H0000FFFF,&H00141418,&H64000000,1,0,0,0,100,100,1,0,1,2.6,1.2,2,48,48,${marginV},1
+Style: PromoSub,${fontName},${fontSize},&H00FFFFFF,&H0000FFFF,&H00141418,&H64000000,1,0,0,0,100,100,1,0,1,2.6,1.2,2,48,48,${marginV},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -74,8 +81,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     const chunks = entry.shot.generatedChunks;
     if (chunks && chunks.length > 0) {
       for (const ch of chunks) {
-        const start = entry.timelineStart + ch.startOffset;
-        const end = Math.min(entry.timelineEnd, entry.timelineStart + ch.endOffset);
+        const start = entry.timelineStart + NARRATION_LEAD_IN_SEC + ch.startOffset;
+        const end = Math.min(entry.timelineEnd, entry.timelineStart + NARRATION_LEAD_IN_SEC + ch.endOffset);
         if (end > start + 0.05 && ch.text.trim()) {
           lines.push(
             `Dialogue: 0,${formatAssTime(start)},${formatAssTime(end)},PromoSub,,0,0,0,,${escapeAssText(ch.text.trim())}`,
@@ -159,6 +166,7 @@ async function runExport(
       const segOut = path.join(workDir, `seg_${String(i).padStart(3, '0')}.mp4`);
       let sourceFile: string | null = null;
       let isImageSource = false;
+      let sourceAvailDur = entry.duration;
       let startSec = 0;
 
       if (entry.shot.kind === 'motion_showreel') {
@@ -172,10 +180,15 @@ async function runExport(
           sourceFile = asset.fullPath;
           isImageSource = asset.kind === 'image';
           startSec = isImageSource ? 0 : entry.shot.sourceIn;
+          sourceAvailDur = isImageSource
+            ? entry.duration
+            : Math.max(0.5, (asset.duration || entry.duration) - startSec);
         }
       }
 
-      const scaleFilter = `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},fps=${fps},setsar=1,format=yuv420p`;
+      const padSec = !isImageSource ? Math.max(0, entry.duration - sourceAvailDur) : 0;
+      const padFilter = padSec > 0.05 ? `,tpad=stop_mode=clone:stop_duration=${(padSec + 0.2).toFixed(3)}` : '';
+      const scaleFilter = `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},fps=${fps},setsar=1,format=yuv420p${padFilter}`;
 
       let res;
       if (sourceFile && isImageSource) {
@@ -206,10 +219,10 @@ async function runExport(
           '-y',
           '-ss',
           startSec.toFixed(3),
-          '-t',
-          entry.duration.toFixed(3),
           '-i',
           sourceFile,
+          '-t',
+          entry.duration.toFixed(3),
           '-an',
           '-vf',
           scaleFilter,

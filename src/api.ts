@@ -128,52 +128,117 @@ export const api = {
       },
     ),
 
-  uploadAssets: (
+  // Sequential per-file upload + 40MB chunking for large videos (>70MB) to stay well under Cloudflare's 100MB limit
+  uploadAssets: async (
     projectId: string,
     files: File[],
     onProgress?: (percent: number) => void,
   ): Promise<{ project: ProjectData; uploadedCount: number; warnings: string[]; projects: ProjectSummary[] }> => {
-    return new Promise((resolve, reject) => {
-      const form = new FormData();
-      const relPaths: string[] = [];
-      for (const file of files) {
-        const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
-        relPaths.push(rel);
+    const CHUNK_THRESHOLD = 70 * 1024 * 1024;
+    const CHUNK_SIZE = 40 * 1024 * 1024;
+    const totalBytes = Math.max(1, files.reduce((sum, f) => sum + f.size, 0));
+    let uploadedBytes = 0;
+    let totalAccepted = 0;
+    const allWarnings: string[] = [];
+    let lastResult: { project: ProjectData; projects: ProjectSummary[] } | null = null;
+
+    const sendXhr = <T,>(url: string, form: FormData, onLoaded?: (bytes: number) => void): Promise<T> =>
+      new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', url);
+        const token = getStoredToken();
+        if (token) xhr.setRequestHeader('x-studio-token', token);
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && onLoaded) onLoaded(ev.loaded);
+        };
+        xhr.onload = () => {
+          try {
+            const data = JSON.parse(xhr.responseText || '{}');
+            if (xhr.status === 401 && data?.requireAuth) {
+              reject(new AuthRequiredError(data?.error));
+              return;
+            }
+            if (xhr.status >= 200 && xhr.status < 300) resolve(data as T);
+            else reject(new Error(data?.error || `上传失败 (${xhr.status})`));
+          } catch {
+            reject(new Error(`上传响应解析失败 (${xhr.status})`));
+          }
+        };
+        xhr.onerror = () => reject(new Error('上传连接中断，请检查网络或文件大小限制'));
+        xhr.send(form);
+      });
+
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      const isLast = i === files.length - 1;
+      const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+
+      if (file.size <= CHUNK_THRESHOLD) {
+        const form = new FormData();
         form.append('files', file, file.name);
+        form.append('relativePaths', JSON.stringify([rel]));
+        if (!isLast) form.append('skipScan', 'true');
+
+        const res = await sendXhr<{
+          project: ProjectData;
+          uploadedCount: number;
+          warnings: string[];
+          projects: ProjectSummary[];
+        }>(`/api/projects/${encodeURIComponent(projectId)}/assets/upload`, form, (loaded) => {
+          onProgress?.(Math.min(99, Math.round(((uploadedBytes + loaded) / totalBytes) * 100)));
+        });
+        uploadedBytes += file.size;
+        totalAccepted += res.uploadedCount || 0;
+        if (res.warnings?.length) allWarnings.push(...res.warnings);
+        lastResult = { project: res.project, projects: res.projects };
+      } else {
+        const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+        const uploadId = `up_${Date.now().toString(36)}_${i}`;
+        for (let c = 0; c < totalChunks; c++) {
+          const start = c * CHUNK_SIZE;
+          const end = Math.min(file.size, start + CHUNK_SIZE);
+          const slice = file.slice(start, end);
+          const isLastChunk = c === totalChunks - 1;
+
+          const form = new FormData();
+          form.append('chunk', slice, file.name);
+          form.append('uploadId', uploadId);
+          form.append('chunkIndex', String(c));
+          form.append('totalChunks', String(totalChunks));
+          form.append('relativePath', rel);
+          if (!isLast) form.append('skipScan', 'true');
+
+          const res = await sendXhr<{
+            completed: boolean;
+            project?: ProjectData;
+            projects?: ProjectSummary[];
+            warnings?: string[];
+          }>(`/api/projects/${encodeURIComponent(projectId)}/assets/upload-chunk`, form, (loaded) => {
+            onProgress?.(Math.min(99, Math.round(((uploadedBytes + start + loaded) / totalBytes) * 100)));
+          });
+
+          if (isLastChunk && res.project && res.projects) {
+            totalAccepted += 1;
+            if (res.warnings?.length) allWarnings.push(...res.warnings);
+            lastResult = { project: res.project, projects: res.projects };
+          }
+        }
+        uploadedBytes += file.size;
       }
-      form.append('relativePaths', JSON.stringify(relPaths));
+      onProgress?.(Math.min(100, Math.round((uploadedBytes / totalBytes) * 100)));
+    }
 
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', `/api/projects/${encodeURIComponent(projectId)}/assets/upload`);
-      const token = getStoredToken();
-      if (token) xhr.setRequestHeader('x-studio-token', token);
+    if (!lastResult) {
+      const [projRes, listRes] = await Promise.all([api.getProject(projectId), api.listProjects()]);
+      lastResult = { project: projRes.project, projects: listRes.projects };
+    }
 
-      xhr.upload.onprogress = (ev) => {
-        if (ev.lengthComputable && onProgress) {
-          onProgress(Math.round((ev.loaded / ev.total) * 100));
-        }
-      };
-
-      xhr.onload = () => {
-        try {
-          const data = JSON.parse(xhr.responseText || '{}');
-          if (xhr.status === 401 && data?.requireAuth) {
-            reject(new AuthRequiredError(data?.error));
-            return;
-          }
-          if (xhr.status >= 200 && xhr.status < 300) {
-            resolve(data);
-          } else {
-            reject(new Error(data?.error || `上传失败 (${xhr.status})`));
-          }
-        } catch {
-          reject(new Error(`上传响应解析失败 (${xhr.status})`));
-        }
-      };
-
-      xhr.onerror = () => reject(new Error('上传连接中断，请检查网络或文件大小限制'));
-      xhr.send(form);
-    });
+    return {
+      project: lastResult.project,
+      projects: lastResult.projects,
+      uploadedCount: totalAccepted,
+      warnings: allWarnings,
+    };
   },
 
   planStoryboard: (

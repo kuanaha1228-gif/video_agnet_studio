@@ -5,7 +5,8 @@ import path from 'node:path';
 import type { AssetItem, CutItem, MotionJob, ProjectData } from '../shared/types.js';
 import { MOTION_DIR, ensureDataDirs, loadSettings } from './config.js';
 import { getMediaBinDirs, resolveFfmpegBin, runBin } from './ffmpeg.js';
-import { getCutTimelineLayout } from './mixer.js';
+import { NARRATION_LEAD_IN_SEC, getCutTimelineLayout } from './mixer.js';
+import { isBinAccessible, killProcessTree as killTreeShared } from './qoder.js';
 import { getPythonBinDir, isSoundStudioAvailable } from './soundStudio.js';
 
 const motionJobs = new Map<string, MotionJob>();
@@ -51,16 +52,7 @@ export function listMotionJobs(): MotionJob[] {
 }
 
 function killProcessTree(child: ChildProcess) {
-  const pid = child.pid;
-  if (!pid) {
-    try { child.kill('SIGKILL'); } catch { /* ignore */ }
-    return;
-  }
-  if (process.platform === 'win32') {
-    spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
-  } else {
-    try { child.kill('SIGTERM'); } catch { /* ignore */ }
-  }
+  killTreeShared(child);
 }
 
 export function cancelMotionJob(jobId: string): MotionJob | undefined {
@@ -252,19 +244,25 @@ async function stageSelectedAssets(
           stagedMediaRel = `staged-assets/${destName}`;
           mediaType = 'image';
         } else if (asset.kind === 'video') {
-          // Trim exact chosen range so motion-showreel HTML loads a crisp lightweight clip
+          // Trim chosen range; if voice-driven duration exceeds remaining video length, smoothly freeze last frame with tpad
           const destName = `shot_${String(i + 1).padStart(2, '0')}.mp4`;
           const destPath = path.join(stagedDir, destName);
-          job.logs.push(`[素材裁切] 镜头 #${i + 1} ${shot.title} (${shot.sourceIn}s~${shot.sourceOut}s)`);
+          const availDur = Math.max(0.5, (asset.duration || entry.duration) - shot.sourceIn);
+          const padSec = Math.max(0, entry.duration - availDur);
+          const vfArgs = padSec > 0.05
+            ? ['-vf', `tpad=stop_mode=clone:stop_duration=${(padSec + 0.2).toFixed(3)}`]
+            : [];
+          job.logs.push(`[素材裁切] 镜头 #${i + 1} ${shot.title} (${shot.sourceIn}s~${(shot.sourceIn + entry.duration).toFixed(1)}s${padSec > 0.05 ? `, 末尾定格补齐 ${padSec.toFixed(1)}s` : ''})`);
           const trimRes = await runBin(ff, [
             '-y',
             '-ss',
             shot.sourceIn.toFixed(3),
-            '-t',
-            entry.duration.toFixed(3),
             '-i',
             asset.fullPath,
+            '-t',
+            entry.duration.toFixed(3),
             '-an',
+            ...vfArgs,
             '-c:v',
             'libx264',
             '-preset',
@@ -288,16 +286,16 @@ async function stageSelectedAssets(
         narrationSegments.push({
           id: ch.id,
           text: ch.text,
-          start: Math.round((entry.timelineStart + ch.startOffset) * 1000) / 1000,
-          end: Math.round((entry.timelineStart + ch.endOffset) * 1000) / 1000,
+          start: Math.round((entry.timelineStart + NARRATION_LEAD_IN_SEC + ch.startOffset) * 1000) / 1000,
+          end: Math.round((entry.timelineStart + NARRATION_LEAD_IN_SEC + ch.endOffset) * 1000) / 1000,
         });
       }
     } else if (shot.narration.trim()) {
       narrationSegments.push({
         id: shot.id,
         text: shot.narration.trim(),
-        start: entry.timelineStart,
-        end: entry.timelineEnd,
+        start: Math.round((entry.timelineStart + NARRATION_LEAD_IN_SEC) * 1000) / 1000,
+        end: Math.max(entry.timelineStart + 0.5, entry.timelineEnd - 0.25),
       });
     }
 
@@ -405,7 +403,7 @@ async function executeWholeCutMotionJob(
   fs.mkdirSync(runRoot, { recursive: true });
 
   try {
-    if (!fs.existsSync(settings.qoderCliPath)) {
+    if (!isBinAccessible(settings.qoderCliPath)) {
       throw new Error(`未找到 Qoder CLI：${settings.qoderCliPath}，请在设置中确认路径`);
     }
 
@@ -486,6 +484,7 @@ async function executeWholeCutMotionJob(
         cwd: runRoot,
         env,
         windowsHide: true,
+        detached: process.platform !== 'win32',
       });
       activeChildren.set(job.jobId, child);
 

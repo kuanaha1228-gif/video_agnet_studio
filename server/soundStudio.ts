@@ -6,6 +6,7 @@ import type { CutItem } from '../shared/types.js';
 import { MIX_DIR, ensureDataDirs, loadSettings } from './config.js';
 import { getMediaBinDirs, resolveFfmpegBin, runBin } from './ffmpeg.js';
 import { getCutTimelineLayout } from './mixer.js';
+import { isBinAccessible } from './qoder.js';
 
 export function getPythonBinDir(): string[] {
   const settings = loadSettings();
@@ -33,7 +34,7 @@ export async function generateSoundStudioBed(params: {
   const skillDir = settings.soundStudioSkillPath;
   const skillMd = path.join(skillDir, 'SKILL.md');
 
-  if (!fs.existsSync(settings.qoderCliPath)) {
+  if (!isBinAccessible(settings.qoderCliPath)) {
     throw new Error(`未找到 Qoder CLI：${settings.qoderCliPath}`);
   }
   if (!fs.existsSync(skillMd)) {

@@ -10,13 +10,21 @@ export interface TimelineEntry {
   duration: number;
 }
 
+const NARRATION_LEAD_IN_SEC = 0.12;
+const NARRATION_BREATH_PAD_SEC = 0.55;
+
 export function buildClientLayout(cut: CutItem): TimelineEntry[] {
   let cursor = 0;
   return cut.shots.map((shot) => {
-    const duration =
+    const baseDur =
       shot.kind === 'motion_showreel'
         ? Math.max(0.5, shot.motionDuration || 4)
         : Math.max(0.5, Math.round((shot.sourceOut - shot.sourceIn) * 1000) / 1000);
+    const voiceNeeded =
+      shot.generatedAudioDuration && shot.generatedAudioDuration > 0
+        ? shot.generatedAudioDuration + NARRATION_BREATH_PAD_SEC
+        : 0;
+    const duration = Math.round(Math.max(baseDur, voiceNeeded) * 1000) / 1000;
     const start = Math.round(cursor * 1000) / 1000;
     cursor += duration;
     const end = Math.round(cursor * 1000) / 1000;
@@ -79,7 +87,8 @@ export function PreviewPlayer({
     const rel = currentTime - activeEntry.timelineStart;
     const chunks = activeEntry.shot.generatedChunks;
     if (chunks && chunks.length > 0) {
-      const hit = chunks.find((c) => rel >= c.startOffset && rel <= c.endOffset + 0.08);
+      const voiceRel = rel - NARRATION_LEAD_IN_SEC;
+      const hit = chunks.find((c) => voiceRel >= c.startOffset && voiceRel <= c.endOffset + 0.08);
       return hit?.text || '';
     }
     const subs = activeEntry.shot.subtitles;

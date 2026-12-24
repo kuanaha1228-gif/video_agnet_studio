@@ -5,12 +5,22 @@ import type { AssetItem, CutItem, ShotItem } from '../shared/types.js';
 import { MIX_DIR, ensureDataDirs } from './config.js';
 import { resolveFfmpegBin, runBin } from './ffmpeg.js';
 
+export const NARRATION_LEAD_IN_SEC = 0.12;
+export const NARRATION_BREATH_PAD_SEC = 0.55;
+
 export function getShotEffectiveDuration(shot: ShotItem): number {
-  if (shot.kind === 'motion_showreel') {
-    return Math.max(0.5, shot.motionDuration || 4);
-  }
-  const clipDur = Math.max(0.5, shot.sourceOut - shot.sourceIn);
-  return Math.round(clipDur * 1000) / 1000;
+  const baseClipDur = shot.kind === 'motion_showreel'
+    ? Math.max(0.5, shot.motionDuration || 4)
+    : Math.max(0.5, shot.sourceOut - shot.sourceIn);
+
+  // Voice-driven timeline: never let narration overlap into the next shot or get clipped!
+  const voiceNeeded =
+    shot.generatedAudioDuration && shot.generatedAudioDuration > 0
+      ? shot.generatedAudioDuration + NARRATION_BREATH_PAD_SEC
+      : 0;
+
+  const finalDur = Math.max(baseClipDur, voiceNeeded);
+  return Math.round(finalDur * 1000) / 1000;
 }
 
 export function getCutTimelineLayout(cut: CutItem): Array<{
@@ -89,7 +99,7 @@ export async function buildCutMixedAudio(cut: CutItem, assets: AssetItem[]): Pro
     if (f && fs.existsSync(f)) {
       args.push('-i', f);
       const idx = inputIdx++;
-      const delayMs = Math.round(entry.timelineStart * 1000);
+      const delayMs = Math.round((entry.timelineStart + NARRATION_LEAD_IN_SEC) * 1000);
       const label = `n${idx}`;
       filterParts.push(
         `[${idx}:a]aresample=48000,aformat=channel_layouts=stereo,adelay=${delayMs}|${delayMs}[${label}]`,
